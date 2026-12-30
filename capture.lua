@@ -1,59 +1,52 @@
 --[[
-  x8stuff / LARP loader payload capture wrapper.
+  x8stuff / LARP loader payload capture wrapper (clipboard-friendly).
 
-  Purpose: dump every Lua chunk the loader compiles — including the real,
-  decrypted per-game script that is served only after you sign in — to files
-  in your executor's workspace folder, WITHOUT changing what the loader does.
-
-  Usage (in your executor, while in the "Fight in a Town" game):
-    1. Paste and RUN this whole file FIRST.
-    2. Then run the normal loader one-liner:
+  Usage in Delta (while in "Fight in a Town"):
+    1. Paste + Execute this whole file FIRST.  It prints "[capture] armed."
+    2. Clear editor, paste + Execute:
          loadstring(game:HttpGet("https://api.x8stuff.lol/scripts/larptown.lua"))()
-    3. Sign in through the loader UI and launch the Fight-in-a-Town script.
-    4. Look in your executor's workspace folder for files named  x8_dump_N.lua
-       Send me the LARGEST / last one(s) — that is the captured payload.
+    3. Sign in, then launch the Fight-in-a-Town script.
+    4. Read Delta's OUTPUT/console. It prints a numbered list like:
+         [capture] #1  size=539893
+         [capture] #2  size=2660117
+         [capture] #3  size=NNNNN   <-- the payload
+    5. Tell me the sizes. To copy one to your clipboard, Execute:
+         __x8copy(3)      -- replace 3 with the payload's number
+       then paste it to me in chat.
 
-  Notes:
-    - This only reads what passes through loadstring/load; it changes nothing.
-    - The captured payload may itself be obfuscated (SARPvm). That is expected;
-      hand it over and it gets devirtualized the same way the loader was.
+  Changes nothing the loader does; only reads what passes through
+  loadstring/load.
 ]]
 
 local gg = (getgenv and getgenv()) or _G
-local dumpn = 0
+gg.__X8_CAPTURES = {}
+local caps = gg.__X8_CAPTURES
 
-local function save(src, tag)
-    dumpn = dumpn + 1
-    local name = string.format("x8_dump_%d_%s_%dB.lua", dumpn, tag or "chunk", #src)
-    local ok = pcall(function() writefile(name, src) end)
-    if ok then
-        print(("[capture] saved %s (%d bytes)"):format(name, #src))
-    else
-        -- fallback: stash in a global so it can be read out later
-        gg.__X8_CAPTURES = gg.__X8_CAPTURES or {}
-        table.insert(gg.__X8_CAPTURES, src)
-        print(("[capture] writefile failed; kept chunk #%d in getgenv().__X8_CAPTURES[%d] (%d bytes)")
-            :format(dumpn, #gg.__X8_CAPTURES, #src))
-    end
+local function note(src, tag)
+    caps[#caps + 1] = src
+    local n = #caps
+    print(("[capture] #%d  size=%d  via=%s"):format(n, #src, tag or "?"))
+    pcall(function() writefile(("x8_dump_%d.lua"):format(n), src) end)
 end
 
 local function wrap(name, fn)
     if type(fn) ~= "function" then return fn end
     return function(src, ...)
-        if type(src) == "string" and #src >= 2000 then
-            pcall(save, src, name)
-        end
+        if type(src) == "string" and #src >= 2000 then pcall(note, src, name) end
         return fn(src, ...)
     end
 end
 
--- Hook the compile entry points the loader uses. HttpGet'd chunks run in the
--- global environment, so overriding the globals catches every stage.
-if rawget(gg, "loadstring") or loadstring then
-    gg.loadstring = wrap("loadstring", gg.loadstring or loadstring)
-end
-if rawget(gg, "load") or load then
-    gg.load = wrap("load", gg.load or load)
+if gg.loadstring or loadstring then gg.loadstring = wrap("loadstring", gg.loadstring or loadstring) end
+if gg.load or load then gg.load = wrap("load", gg.load or load) end
+
+-- helper you call afterwards to put a captured chunk on the clipboard
+gg.__x8copy = function(i)
+    local s = caps[i]
+    if not s then print("[capture] no capture #" .. tostring(i)); return end
+    local ok = pcall(function() setclipboard(s) end)
+    print(ok and ("[capture] copied #" .. i .. " (" .. #s .. " bytes) to clipboard")
+             or  "[capture] setclipboard unavailable")
 end
 
-print("[capture] armed. Now run the loader and launch the script.")
+print("[capture] armed. Run the loader, sign in, launch. Then check output.")
