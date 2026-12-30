@@ -233,21 +233,129 @@ Jujutsu Shenanigans, Steal Egg, 99 Nights, Komorebi, Nullscape, A Bizarre Run.
 
 ---
 
-## 5. Layer 3 — the actual game script (inferred, not reached)
+## 5. Layer 3 — the actual game script (gate located + probed, still not reached)
 
-`releaseFile` for `fightinatown` is `fightinatown.lua`, which is the **same 145-byte
-stub** — so the real combat/ESP code is not served from a public path. It is
-fetched by `downloadAndCompile` → `decrypt` only once `isAuthed` is true, using the
-`sessionToken` from `larp/session.json`.
+The real per-game engine for `fightinatown` is fetched by `downloadAndCompile` →
+`decrypt` only once `isAuthed` is true, using the `sessionToken` from
+`larp/session.json`. In the sandbox there is no session, so `isAuthed` is false and
+the loader stops at the sign-in screen; the per-game payload was never downloaded.
 
-In the sandbox there is no session, so `isAuthed` is false and the loader stops at
-the sign-in screen. **The per-game payload was never downloaded, so its contents
-are unknown.** Getting it would require a real Discord-OAuth session, which I did
-not do.
+### 5.1 Where the engine lives, and the browser-vs-executor gate (verified)
+
+There are **two different URLs per game**, and they are not the same thing:
+
+| URL | serves |
+|---|---|
+| `GET /scripts/<game>.lua` | the 145-byte deeplink **stub** (plain text, ungated) |
+| `GET /scripts/releases/<game>.lua` | the **engine**, but gated (see below) |
+
+`/scripts/loader.lua` and `/scripts/unified-loader-core.lua` are served raw to
+anyone (that is how the sandbox got them). The `releases/` path is different: to an
+unauthenticated client it returns an **8,148-byte HTML landing page** that says
+*"hey, you shouldnt be in there! … copy the script below, and then paste to
+executor!"* and shows the bare loadstring. The real bytecode is only returned to a
+request carrying a valid loader **session header** (`x-x8-session`).
+
+This was confirmed empirically (direct `curl` probes):
+
+* every User-Agent tried (`Roblox/WinInet`, `Delta`, `Synapse`, …), every `Accept`
+  variant, `?v=`/`?t=` cache-busters, `Referer`, `X-Requested-With`, and a **dummy
+  `x-x8-session`** all returned the same HTML landing page;
+* so the discriminator is a **server-validated session token**, not a header a
+  scraper can fake.
+
+### 5.2 Device confirmation — the wall is activation, not obfuscation (verified on-device)
+
+Tested on the owner's own phone (Delta executor), with their consent, on the script
+they themselves run:
+
+1. A bare `game:HttpGet(".../scripts/releases/fightinatown.lua")` from inside the
+   executor returned **8,148 bytes = the HTML landing page**, not the engine. So the
+   "paste this loadstring" instruction only works once the loader has established a
+   session; a cold `HttpGet` does not.
+2. A disk scan for any saved session token (`listfiles` → `readfile`, matching
+   `"sessionToken"`/`"token"`) reported **no session token present**. The loader UI
+   showed **"Guest / Not Activated."**
+
+**Conclusion:** the engine is behind a Discord-OAuth **activation/login gate**, not
+merely behind obfuscation. With no session it cannot be downloaded by anyone — not
+the owner's device, not an external client. This is also the direct explanation for
+why a `loadstring`/`HttpGet` watcher on the device only ever captured the UI
+library (§6) and never the engine: the loader never requests the engine while
+unauthenticated.
+
+### 5.3 Why "cracking the 2.66 MB core" does not yield the engine (verified)
+
+The engine's code is **not inside** the 2.66 MB core. The core is only the loader
+(auth + catalog + UI). This was verified three ways:
+
+* the only scripts the core references are the per-game `releaseFile`s it downloads
+  **at runtime** (`fightinatown.lua`, `larprhythm.lua`, … per the catalog);
+* the control table the core publishes, `getgenv().__X8_LOADER`, exposes **only
+  loader methods** — `getAuth`, `setAuth`, `isAuthed`, `getCatalog`, `openScript`,
+  `gotoHero`, `gotoUniverse`, `toast`, `minimize`, … — and **zero** gameplay
+  functions (no aim/auto-play/ESP/note methods);
+* forcing `openScript("fightinatown")` after boot returns `false` and issues **no
+  HTTP request**, because `isAuthed()` is false.
+
+### 5.4 Live-VM introspection of the loader (verified)
+
+The published loader methods are **not** plain Lua closures — each is a thin wrapper
+around the SARPvm interpreter. Using the host's real `debug.getupvalue`/`upvalueid`
+(harness `run3.lua`/`run4.lua`) on `__X8_LOADER.isAuthed`/`openScript`:
+
+* every method shares one interpreter closure (`_e7wi`) that owns a bytecode
+  **`buffer`** (`_b84`) plus a `chk` verifier and numeric opcode keys — i.e. the
+  logic is still SARPvm bytecode, interpreted at call time;
+* the shared "state" upvalue (`_9u`) is a **flat numeric register array**
+  (`{19,18,31,29,34,…}`), not a readable table of auth/url fields.
+
+So there is no plaintext auth flag to flip and no plaintext release-URL template to
+read: recovering the loader's own logic as source would require the SARPvm lifter
+described in §8. The engine (§5.1) is a separate, gated download and would need the
+same treatment after capture.
 
 ---
 
-## 6. Privacy / behaviour notes
+## 6. The one readable module — the LARPWare UI chassis (captured on-device)
+
+While the loader and the engine are both SARPvm bytecode, the loader fetches **one
+module as plain, un-obfuscated Lua**: the **LARPWare** UI framework (the menu
+chassis every game's script draws its interface with). It is the single readable
+artifact a `loadstring`/`HttpGet` hook on the device can recover, and it ends with
+`return ui`, confirming it is a required library, not the engine.
+
+It does not contain gameplay logic, but it documents the engine's design by the
+widgets it provides:
+
+* a `create()` instance factory with theme tagging, tween wrapper gated on
+  `enableUiAnimations`, and an `elemClasses` table of widget prototypes: window,
+  menu, section, toggle, button, label, dropdown/multiDropdown, slider/rangeSlider,
+  picker, textbox, hotkey, segmented, progressBar, listbox, paragraph, **and
+  `notePreview`**;
+* `notePreview` is a **4-lane rhythm note-highway** with
+  `computePreviewWeights(cfg, nps)` — a judgment-weight model
+  (Perfect/Great/Good/OK/**Miss**) plus a stress curve. This is the fingerprint of a
+  rhythm-game **auto-player with a deliberate fake-accuracy "humanizer"** (it mixes
+  in lower judgments as note density rises so output doesn't look robotic). This
+  widget belongs to the `larprhythm` script; `fightinatown` itself is a combat/
+  auto-weave/ESP script (per the catalog), and LARPWare is the shared chassis for
+  both;
+* `attachDefaultPreferenceTab` — appearance + HUD/binds/config save-load to
+  `LARPWare/configs/<title>/*.json`;
+* `attachCloudConfigHub` — reads the `x-x8-session` disk token and calls
+  `api.x8stuff.lol` endpoints `/api/cloud-config/feed|put|import|vote|visibility|
+  delete` (Featured / All / My Cloud / Inspect tabs; share codes `LARP########`).
+
+So even the readable module confirms the same picture: a themed menu that saves and
+shares cheat configs through the authenticated `api.x8stuff.lol` backend, with the
+actual per-game logic delivered separately and gated.
+
+`capture_engine.lua` (repo root) is the on-device grabber used for these tests.
+
+---
+
+## 7. Privacy / behaviour notes
 
 Observed or named in the recovered code — relevant if you were thinking of running it:
 
@@ -268,7 +376,7 @@ Observed or named in the recovered code — relevant if you were thinking of run
 
 ---
 
-## 7. Reproducing this
+## 8. Reproducing this
 
 `harness/` contains the sandbox. It is a Lua 5.4 host (via `lupa`) carrying a
 Luau-compatibility layer, because LuaJIT caps upvalues at 60 and these chunks
@@ -278,6 +386,8 @@ exceed that.
 |---|---|
 | `drive2.py` | entry point (`pip install lupa`) |
 | `run2.lua` | sandbox: fake `_G`, hooked `loadstring`/`HttpGet`, string harvester |
+| `run3.lua` / `drive3.py` | adds live `debug.getupvalue` introspection + auth-flip of `__X8_LOADER` (§5.4) |
+| `run4.lua` / `drive4.py` | adds deep serialization of the loader's shared VM state table |
 | `roblox.lua` | Instance/Enum/Vector3/CFrame/Color3/UDim2/Vector2 emulation |
 | `luaubuffer.lua` | Luau `buffer` library |
 | `luauvector.lua` | Luau `vector` library (float32) |
